@@ -193,6 +193,7 @@ a.ext{color:var(--accent)}
 
   <footer>
     資料來源：盤中報價與當日走勢由瀏覽器向鉅亨網公開行情 API 抓取，約延遲 1–2 分鐘（以頁面標示的報價時間為準）；
+    鉅亨抓不到時自動改用 FinMind 最新交易日收盤價（頁面上方會標示），兩者都抓不到才顯示建置快照。
     股價日 K、三大法人買賣超與除權息紀錄向 FinMind 公開 API 抓取（原始資料為臺灣證券交易所／櫃買中心盤後資料，至最新交易日）。
     ETF 預估淨值／折溢價請看
     <a href="https://mis.twse.com.tw/stock/etf_nav.jsp?ex=tse" target="_blank" rel="noreferrer">證交所基本市況報導（MIS）</a>。
@@ -322,6 +323,7 @@ var rangeKey = "3mo", subKey = "rsi", showMA = true, showBB = false, showVol = t
 var hoverIdx = null;
 var calcByCode = {};
 var fetchFailed = false, fetching = false, liveOk = false, pollSec = 30, pollTimer = null;
+var quoteSource = null, lastQuoteAt = 0, lastFallbackAt = 0; // quoteSource: "cnyes" | "finmind" | null
 var RANGES = [
   { key: "intraday", label: "當日", count: 9999 },
   { key: "1mo", label: "1月", count: 22 },
@@ -371,10 +373,18 @@ function isoDaysAgo(days) {
   var d = new Date(Date.UTC(g("year"), g("month") - 1, g("day")) - days * 86400000);
   return d.toISOString().slice(0, 10);
 }
+function fetchWithTimeout(url, ms) {
+  if (typeof AbortController === "undefined") return fetch(url);
+  var ctrl = new AbortController();
+  var timer = setTimeout(function () { ctrl.abort(); }, ms || 10000);
+  return fetch(url, { signal: ctrl.signal }).then(function (res) {
+    clearTimeout(timer); return res;
+  }, function (err) { clearTimeout(timer); throw err; });
+}
 function finmind(dataset, code, startDate) {
   var url = "https://api.finmindtrade.com/api/v4/data?dataset=" + dataset +
             "&data_id=" + encodeURIComponent(code) + "&start_date=" + startDate;
-  return fetch(url).then(function (res) {
+  return fetchWithTimeout(url, 15000).then(function (res) {
     if (!res.ok) throw new Error("FinMind HTTP " + res.status);
     return res.json();
   }).then(function (json) {
@@ -408,10 +418,9 @@ function loadInsights(item) {
     .catch(function (e) { item.divError = e.message; });
   return Promise.all([inst, div]).then(function () { item.liveInsights = true; });
 }
-function loadQuotes() {
-  if (!order.length) return Promise.resolve(false);
+function loadQuotesCnyes() {
   var syms = order.map(function (c) { return "TWS:" + c + ":STOCK"; }).join(",");
-  return fetch("https://ws.api.cnyes.com/ws/api/v1/quote/quotes/" + syms)
+  return fetchWithTimeout("https://ws.api.cnyes.com/ws/api/v1/quote/quotes/" + syms + "?_=" + Date.now(), 8000)
     .then(function (res) { if (!res.ok) throw new Error("鉅亨行情 HTTP " + res.status); return res.json(); })
     .then(function (json) {
       var rows = json && json.data;
@@ -427,7 +436,7 @@ function loadQuotes() {
           pct: r["56"] != null ? r["56"] : (r["21"] ? ((r["6"] - r["21"]) / r["21"]) * 100 : 0),
           volumeShares: (r["200013"] || 0) * 1000,
           limitUp: r["75"], limitDown: r["76"],
-          date: (r["200007"] || 0) * 1000, isLive: true
+          date: (r["200007"] || 0) * 1000, isLive: true, source: "cnyes"
         };
         if (r["200009"]) item.name = r["200009"];
         if (r["200061"] === "ETF") item.isEtf = true;
@@ -437,15 +446,66 @@ function loadQuotes() {
         }
       });
       if (!got) throw new Error("鉅亨行情查無自選代號");
-      liveOk = true;
+      liveOk = true; quoteSource = "cnyes"; lastQuoteAt = Date.now();
       return flashes;
     });
+}
+/* Fallback when the cnyes quote API is unreachable (blocked webview, network
+   filter, outage): FinMind's latest daily bar per code. That is the latest
+   trading day's close, not an intraday tick, and the banner says so. */
+function loadQuotesFinmind() {
+  if (quoteSource === "finmind" && Date.now() - lastFallbackAt < 5 * 60 * 1000 &&
+      order.every(function (c) { return items[c] && items[c].live; })) {
+    return Promise.resolve({});
+  }
+  var flashes = {}, got = 0;
+  var jobs = order.map(function (code) {
+    var item = items[code];
+    return finmind("TaiwanStockPrice", code, isoDaysAgo(14)).then(function (rows) {
+      var bars = barsFromRows(rows);
+      if (!bars.length || !item) throw new Error("FinMind 查無 " + code);
+      var b = bars[bars.length - 1];
+      if (!item.bars || !item.bars.length) item.bars = bars;
+      else if (b.t > item.bars[item.bars.length - 1].t) item.bars.push(b);
+      else if (b.t === item.bars[item.bars.length - 1].t) item.bars[item.bars.length - 1] = b;
+      var before = quoteOf(item);
+      var diff = b.spread != null ? b.spread : 0;
+      var prevClose = b.c - diff;
+      item.live = {
+        price: b.c, open: b.o, high: b.h, low: b.l, prevClose: prevClose,
+        diff: diff, pct: prevClose ? (diff / prevClose) * 100 : 0,
+        volumeShares: b.v, date: b.t, isLive: false, source: "finmind"
+      };
+      got++;
+      if (before && before.price !== item.live.price) {
+        flashes[code] = item.live.price > before.price ? "up" : "down";
+      }
+    });
+  });
+  return Promise.allSettled(jobs).then(function () {
+    if (!got) throw new Error("FinMind 報價也抓不到");
+    liveOk = false; quoteSource = "finmind";
+    lastQuoteAt = Date.now(); lastFallbackAt = Date.now();
+    return flashes;
+  });
+}
+function loadQuotes() {
+  if (!order.length) return Promise.resolve({});
+  return loadQuotesCnyes().catch(function () {
+    // One retry for transient webview/network failures, then FinMind.
+    return new Promise(function (resolve) { setTimeout(resolve, 700); })
+      .then(loadQuotesCnyes)
+      .catch(function () { return loadQuotesFinmind(); });
+  }).catch(function (err) {
+    quoteSource = null; liveOk = false;
+    throw err;
+  });
 }
 function loadIntraday(item) {
   var now = Math.floor(Date.now() / 1000);
   var url = "https://ws.api.cnyes.com/ws/api/v1/charting/history?symbol=TWS:" + item.code +
             ":STOCK&resolution=5&from=" + (now - 86400 * 4) + "&to=" + now;
-  return fetch(url).then(function (res) {
+  return fetchWithTimeout(url, 8000).then(function (res) {
     if (!res.ok) throw new Error("鉅亨走勢 HTTP " + res.status);
     return res.json();
   }).then(function (json) {
@@ -509,6 +569,10 @@ function renderBanner() {
       "</strong> · 日 K／法人資料至 " + (daily ? fmtDate(daily.t) : "—") +
       " · ETF 折溢價看 " +
       '<a href="https://mis.twse.com.tw/stock/etf_nav.jsp?ex=tse" target="_blank" rel="noreferrer">證交所 MIS</a>。';
+  } else if (quoteSource === "finmind" && q) {
+    el.innerHTML = "鉅亨即時報價暫時抓不到，已自動改用 FinMind 最新交易日收盤價（<strong class=\"mono\">" +
+      fmtDate(q.date) + "</strong>）· 更新時間 <strong class=\"mono\">" + fmtTime(lastQuoteAt) +
+      "</strong> · 即時報價恢復後會自動切回。";
   } else {
     el.innerHTML = "顯示最新交易日收盤價（" + (daily ? fmtDate(daily.t) : "—") +
       "），即時報價暫時抓不到，稍後自動再試。";
@@ -547,7 +611,8 @@ function renderDetailHead() {
     '<span class="mono">' + esc(item.code) + " · " + (item.market === "otc" ? "上櫃" : "上市") + (item.isEtf ? " · ETF" : "") + "</span></h2>" +
     '<p class="small mono" style="margin:.2rem 0 0">' +
     (q && q.isLive ? "報價時間 " + fmtDate(q.date) + " " + fmtTime(q.date) + "（延遲約 1–2 分鐘）"
-                   : "最新收盤 " + (q ? fmtDate(q.date) : "—")) + "</p></div>" +
+                   : "最新收盤 " + (q ? fmtDate(q.date) : "—") +
+                     (q && q.source === "finmind" ? "（FinMind）" : "")) + "</p></div>" +
     '<div class="bigprice"><b class="mono ' + (q ? signCls(q.diff) : "") + '">' + fmtPrice(q && q.price) + "</b>" +
     '<span class="mono ' + (q ? signCls(q.diff) : "dim") + '">' +
     (q ? (q.diff >= 0 ? "▲" : "▼") + " " + Math.abs(q.diff).toFixed(2) + " (" + (q.pct >= 0 ? "+" : "") + q.pct.toFixed(2) + "%)" : "—") +
